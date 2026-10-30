@@ -1,34 +1,166 @@
-import { itineraryDraftSchema } from "../validation/schemas.js";
-import { validateItinerary } from "../validation/itinerary.validator.js";
-import { prisma } from "../db.js";
-import type { AuthRequest } from "../types.js";
-import { routeParam } from "../utils/params.js";
+// backend/src/controllers/planning.controller.ts
+import { Request, Response } from "express";
+import { GoogleGenAI } from "@google/genai";
+import { webSearchDeclaration, executeWebSearch, weatherDeclaration, executeWeatherCheck } from "../ai/tools.js";
 
-// This endpoint is the clean handoff between Arav's AI and Mustafa's backend.
-// Arav can generate any candidate that conforms to the schema.
-// The backend then becomes the deterministic authority.
-export async function validateDraft(req: AuthRequest, res: any) {
-  const tripId = routeParam(req.params.tripId);
-  if (!tripId) return res.status(400).json({ error: "Missing trip id" });
+// Initialize the Gemini client
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: { timeout: 60_000 }
+});
 
-  const trip = await prisma.trip.findFirst({
-    where: {
-      id: tripId,
-      userId: req.user!.id
+async function retryTransientRequest<T>(request: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await request();
+    } catch (error) {
+      const status =
+        typeof error === "object" && error !== null && "status" in error
+          ? error.status
+          : undefined;
+      const canRetry =
+        typeof status === "number" && [429, 500, 503, 504].includes(status);
+
+      if (!canRetry || attempt >= 2) throw error;
+
+      await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** attempt));
     }
-  });
+  }
+}
 
-  if (!trip) return res.status(404).json({ error: "Trip not found" });
+export async function generateMap(req: Request, res: Response) {
+  const { origin, destination, duration, budget } = req.body;
 
-  const draft = itineraryDraftSchema.parse(req.body);
+  if (!origin || !destination) {
+    return res.status(400).json({ error: "Origin and destination are required." });
+  }
 
-  const validation = validateItinerary({
-    trip,
-    days: draft.days
-  });
+  // 1. Define the numerical brackets based on the user's dropdown selection
+  let budgetRange = "";
+  if (budget === "budget") budgetRange = "strictly under ₹5,000 INR total";
+  else if (budget === "moderate") budgetRange = "between ₹5,000 and ₹20,000 INR total";
+  else if (budget === "luxury") budgetRange = "between ₹20,000 and ₹50,000 INR total";
 
-  res.json({
-    source: "deterministic-validation-engine",
-    validation
-  });
+  // 2. The Finalized System Prompt
+  // 2. The Finalized System Prompt
+  const systemInstruction = `
+    You are an elite, highly logistical AI travel planner. The user is traveling from ${origin} to ${destination} for ${duration} days on a ${budget} budget (${budgetRange}).
+    
+    YOUR OBJECTIVES & CONSTRAINTS:
+    1. ZERO HALLUCINATION: You cannot invent places, prices, or logistics. Every recommendation must be grounded in reality.
+    2. BUDGET ALIGNMENT WITH MARGINS (${budgetRange}): Target this specific price bracket. A flexible margin of 10-15% over the maximum limit is acceptable if it significantly improves the itinerary quality or safety, but you must not exceed this margin. Verify pricing using your search tool.
+    3. AVOID TOURIST TRAPS: Recommend authentic, highly-rated local hidden gems.
+    4. SPATIAL REALITY: Ensure activities scheduled on the same day are geographically close to each other. Provide accurate approximate latitude and longitude coordinates for every hotel and activity in ${destination}.
+    
+    TOOL EXECUTION RULES (CRITICAL):
+    - You MUST use the 'get_weather' tool to check conditions for ${destination}.
+    - BATCH YOUR SEARCHES: You MUST use the 'web_search' tool efficiently in a single query (e.g., query: "best ${budget} hotels under ${budgetRange} AND top hidden gem restaurants in ${destination}").
+    
+    OUTPUT FORMAT:
+    You MUST output your final response STRICTLY as a pure JSON object matching this exact schema:
+    {
+      "message": "A 2-3 sentence overarching trip summary.",
+      "weatherSummary": "Live weather details and packing/clothing tip for ${destination}.",
+      "hotelSuggestions": [
+        {
+          "name": "Verified Hotel Name",
+          "pricePerNight": "₹X,XXX/night",
+          "rating": "4.X/5",
+          "bookingTip": "Why this fits the ${budget} tier and area location",
+          "latitude": NUMBER,
+          "longitude": NUMBER
+        }
+      ],
+      "itinerary": [
+        {
+          "day": NUMBER,
+          "theme": "Brief title for the day (e.g., 'Old City & Culinary Trail')",
+          "weatherNote": "Best time to step out based on current conditions",
+          "activities": [
+            {
+              "time": "Morning | Afternoon | Evening",
+              "title": "Specific Place/Restaurant Name",
+              "description": "2 sentences explaining what to do/eat here and why it is a gem.",
+              "estimatedCost": "₹X",
+              "latitude": NUMBER,
+              "longitude": NUMBER
+            }
+          ]
+        }
+      ]
+    }
+    
+    Do not use markdown formatting like \`\`\`json. Return pure JSON. Generate exactly ${duration} days in the itinerary array.
+  `;
+
+  try {
+    console.log(`Generating itinerary for ${origin} to ${destination} (${duration} days).`);
+
+    const chat = ai.chats.create({
+      model: "gemini-3.5-flash-lite",
+      config: {
+        systemInstruction,
+        tools: [{ functionDeclarations: [webSearchDeclaration, weatherDeclaration] }],
+        temperature: 0.2,
+        responseMimeType: "application/json",
+        maxOutputTokens: 8000,
+      }
+    });
+
+    let response = await retryTransientRequest(() => chat.sendMessage({
+      message: `Plan my ${duration}-day ${budget} trip from ${origin} to ${destination}.`
+    }));
+
+    // Multi-turn MCP Loop: keeps running until Gemini finishes all tool calls
+    let loopCount = 0;
+    while (response.functionCalls && response.functionCalls.length > 0 && loopCount < 4) {
+      loopCount++;
+      console.log(`Round ${loopCount}: Executing ${response.functionCalls.length} tool call(s)...`);
+      
+      const toolResponses = await Promise.all(
+        response.functionCalls.map(async (call) => {
+          console.log(`Starting itinerary tool: ${call.name}`);
+          let toolResult = "";
+          
+          if (call.name === "web_search") {
+            const args = call.args as { query: string };
+            toolResult = await executeWebSearch(args.query);
+          } else if (call.name === "get_weather") {
+            const args = call.args as { city: string };
+            toolResult = await executeWeatherCheck(args.city);
+          }
+
+          console.log(`Finished itinerary tool: ${call.name}`);
+          return {
+            functionResponse: {
+              name: call.name,
+              response: { result: toolResult }
+            }
+          };
+        })
+      );
+
+      console.log("Sending tool results to Gemini...");
+      response = await retryTransientRequest(() =>
+        chat.sendMessage({ message: toolResponses })
+      );
+    }
+    
+    console.log("Gemini finished generating the final response.");
+
+    const textOutput = response.text || "{}";
+    const cleanJson = textOutput.replace(/^```json\s*/, "").replace(/\s*```$/, "");
+    
+    const finalPayload = JSON.parse(cleanJson);
+    console.log(`Successfully parsed JSON! Days generated: ${finalPayload.itinerary?.length || 0}`);
+
+    return res.json(finalPayload);
+
+  } catch (error) {
+    console.error("LLM Generation Error:", error);
+    return res.status(500).json({ 
+      error: "Failed to generate itinerary.",
+      details: error instanceof Error ? error.message : "Unknown error" 
+    });
+  }
 }

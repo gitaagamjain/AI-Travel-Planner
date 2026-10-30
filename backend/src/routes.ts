@@ -28,14 +28,9 @@ api.get("/places/:placeId", requireAuth, asyncHandler(places.details));
 
 api.post("/routes/directions", requireAuth, asyncHandler(routes.directions));
 
+api.post("/planning/generate-map", asyncHandler(planning.generateMap));
 api.post("/trips/:id/itinerary", requireAuth, asyncHandler(itinerary.createItinerary));
 api.get("/trips/:id/itinerary", requireAuth, asyncHandler(itinerary.getItinerary));
 api.post("/itineraries/:id/validate", requireAuth, asyncHandler(itinerary.validateItineraryRecord));
 api.patch("/activities/:id", requireAuth, asyncHandler(itinerary.updateActivity));
 api.delete("/activities/:id", requireAuth, asyncHandler(itinerary.deleteActivity));
-
-api.post(
-  "/planning/:tripId/validate-draft",
-  requireAuth,
-  asyncHandler(planning.validateDraft)
-);
