@@ -1,4 +1,4 @@
-const API_BASE =
+export const API_BASE =
   import.meta.env.VITE_API_BASE_URL ?? "http://localhost:4000/api/v1";
 
 // One small API client keeps HTTP details out of React components.
@@ -19,8 +19,13 @@ export async function apiFetch<T>(
   });
 
   if (!response.ok) {
-    const error = await response.json().catch(() => ({}));
-    throw new Error(error.error ?? `Request failed: ${response.status}`);
+    const error = await response.json().catch(() => null) as {
+      error?: string;
+      details?: string;
+    } | null;
+    throw new Error(
+      error?.details ?? error?.error ?? `Request failed: ${response.status}`
+    );
   }
 
   if (response.status === 204) {

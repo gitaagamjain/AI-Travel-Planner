@@ -31,7 +31,27 @@ Content-Type: application/json
 
 See `contracts/ITINERARY-DRAFT.json` for the itinerary format.
 
-## AI → Backend
+## Frontend → Backend
+
+### Generate itinerary
+
+```http
+POST /api/v1/planning/generate-map
+Content-Type: application/json
+
+{
+  "origin": "Delhi",
+  "destination": "Jaipur",
+  "duration": 3,
+  "budget": "moderate"
+}
+```
+
+The response contains a `scene`, a summary `message`, and an `itinerary` array.
+The current frontend keeps itinerary suggestions out of the UI and only logs the
+response in the browser console.
+
+## Planned AI validation contract
 
 ### Validate candidate
 
