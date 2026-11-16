@@ -18,6 +18,13 @@ Required screens from the project design:
 
 The backend API client is already provided in `src/api/client.ts`.
 
+## Accounts and saved trips
+
+The app supports account registration and login through the backend. Guest users
+can still generate routes and itinerary suggestions. When signed in, planning a
+trip saves its origin, destination, dates, duration, and selected budget to the
+user's account. The generated itinerary itself remains session-only.
+
 ## Start
 
 ```powershell

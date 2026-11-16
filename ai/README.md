@@ -18,13 +18,14 @@ The AI should ultimately call:
 
 ```text
 GET /api/v1/trips/:id
-POST /api/v1/places/search
+GET /api/v1/places/search?query=...
 POST /api/v1/routes/directions
-POST /api/v1/planning/:tripId/validate-draft
 POST /api/v1/trips/:id/itinerary
 ```
 
-The exact route list is in `contracts/API-CONTRACT.md`.
+The itinerary persistence endpoint validates the draft before saving it. The
+separate `/planning/:tripId/validate-draft` endpoint described in
+`contracts/API-CONTRACT.md` is planned, but is not registered by the backend yet.
 
 ## Recommended AI flow
 

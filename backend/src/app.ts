@@ -45,7 +45,15 @@ app.get("/health", (_req, res) => {
 app.use(
   "/docs",
   swaggerUi.serve,
-  swaggerUi.setup(swaggerSpec)
+  swaggerUi.setup(swaggerSpec, {
+    customSiteTitle: "AI Travel Planner API Docs",
+    swaggerOptions: {
+      docExpansion: "none",
+      filter: true,
+      displayRequestDuration: true,
+      persistAuthorization: true
+    }
+  })
 );
 
 app.use("/api/v1", api);
