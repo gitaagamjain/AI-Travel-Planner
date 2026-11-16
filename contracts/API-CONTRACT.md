@@ -47,7 +47,8 @@ Content-Type: application/json
 }
 ```
 
-The response contains a `scene`, a summary `message`, and an `itinerary` array.
+The response contains a summary `message`, `weatherSummary`, `hotelSuggestions`,
+and an `itinerary` array.
 The current frontend keeps itinerary suggestions out of the UI and only logs the
 response in the browser console.
 

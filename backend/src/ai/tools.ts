@@ -86,3 +86,202 @@ export async function executeWeatherCheck(city: string) {
     return "An error occurred while fetching the weather.";
   }
 }
+
+export type DailyWeatherForecast = {
+  day: number;
+  date: string;
+  status: "available" | "not_yet_available" | "unavailable";
+  condition?: string;
+  minTemperatureC?: number;
+  maxTemperatureC?: number;
+  peakPrecipitationChance?: number;
+};
+
+type OpenWeatherForecastEntry = {
+  dt?: number;
+  main?: {
+    temp?: number;
+    temp_min?: number;
+    temp_max?: number;
+  };
+  weather?: Array<{ description?: string }>;
+  pop?: number;
+};
+
+type OpenWeatherForecastResponse = {
+  city?: { timezone?: number };
+  list?: OpenWeatherForecastEntry[];
+};
+
+function getTripDates(startDate: string, duration: number) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !Number.isInteger(duration) || duration < 1 || duration > 31) {
+    return [];
+  }
+
+  const firstDate = new Date(`${startDate}T00:00:00.000Z`);
+  if (Number.isNaN(firstDate.getTime()) || firstDate.toISOString().slice(0, 10) !== startDate) {
+    return [];
+  }
+
+  return Array.from({ length: duration }, (_, index) => {
+    const date = new Date(firstDate);
+    date.setUTCDate(date.getUTCDate() + index);
+    return { day: index + 1, date: date.toISOString().slice(0, 10) };
+  });
+}
+
+function unavailableForecastDays(
+  days: Array<{ day: number; date: string }>,
+  status: "unavailable" | "not_yet_available" = "unavailable"
+): DailyWeatherForecast[] {
+  return days.map(({ day, date }) => ({ day, date, status }));
+}
+
+export async function executeDailyWeatherForecast(
+  destinationCoordinates: { latitude: number; longitude: number } | undefined,
+  startDate: string | undefined,
+  duration: number
+): Promise<DailyWeatherForecast[]> {
+  if (!startDate) return [];
+
+  const tripDates = getTripDates(startDate, duration);
+  if (tripDates.length === 0) return [];
+
+  const apiKey = process.env.OPENWEATHER_API_KEY;
+  if (!apiKey) {
+    console.error("Missing OPENWEATHER_API_KEY; daily forecast is unavailable.");
+    return unavailableForecastDays(tripDates);
+  }
+
+  if (
+    !destinationCoordinates ||
+    !Number.isFinite(destinationCoordinates.latitude) ||
+    destinationCoordinates.latitude < -90 ||
+    destinationCoordinates.latitude > 90 ||
+    !Number.isFinite(destinationCoordinates.longitude) ||
+    destinationCoordinates.longitude < -180 ||
+    destinationCoordinates.longitude > 180
+  ) {
+    console.error("Destination coordinates are unavailable; daily forecast is unavailable.");
+    return unavailableForecastDays(tripDates);
+  }
+
+  const url = new URL("https://api.openweathermap.org/data/2.5/forecast");
+  url.search = new URLSearchParams({
+    lat: String(destinationCoordinates.latitude),
+    lon: String(destinationCoordinates.longitude),
+    appid: apiKey,
+    units: "metric"
+  }).toString();
+
+  const abortController = new AbortController();
+  const timeout = setTimeout(() => abortController.abort(), 8_000);
+
+  try {
+    const response = await fetch(url, { signal: abortController.signal });
+    if (!response.ok) {
+      console.error(`OpenWeather forecast request failed with status ${response.status}.`);
+      return unavailableForecastDays(tripDates);
+    }
+
+    const data = await response.json() as OpenWeatherForecastResponse;
+    const timezoneOffset = data.city?.timezone;
+    if (
+      !Array.isArray(data.list) ||
+      typeof timezoneOffset !== "number" ||
+      !Number.isFinite(timezoneOffset) ||
+      data.list.length === 0
+    ) {
+      console.error("OpenWeather returned an invalid forecast response.");
+      return unavailableForecastDays(tripDates);
+    }
+
+    const grouped = new Map<string, OpenWeatherForecastEntry[]>();
+    for (const entry of data.list) {
+      if (typeof entry.dt !== "number" || !Number.isFinite(entry.dt)) continue;
+
+      const localDate = new Date((entry.dt + timezoneOffset) * 1000);
+      const date = [
+        localDate.getUTCFullYear(),
+        String(localDate.getUTCMonth() + 1).padStart(2, "0"),
+        String(localDate.getUTCDate()).padStart(2, "0")
+      ].join("-");
+      const entries = grouped.get(date) ?? [];
+      entries.push(entry);
+      grouped.set(date, entries);
+    }
+
+    const forecastDates = [...grouped.keys()].sort();
+    const lastForecastDate = forecastDates.at(-1);
+    return tripDates.map(({ day, date }) => {
+      const entries = grouped.get(date);
+      if (entries?.length) {
+        const minimums: number[] = [];
+        const maximums: number[] = [];
+        const conditions = new Map<string, number>();
+        const precipitationChances: number[] = [];
+
+        for (const entry of entries) {
+          const temperature = entry.main?.temp;
+          const minimum = entry.main?.temp_min;
+          const maximum = entry.main?.temp_max;
+          const minimumValue =
+            typeof minimum === "number" && Number.isFinite(minimum) ? minimum : temperature;
+          const maximumValue =
+            typeof maximum === "number" && Number.isFinite(maximum) ? maximum : temperature;
+          if (typeof minimumValue === "number" && Number.isFinite(minimumValue)) {
+            minimums.push(minimumValue);
+          }
+          if (typeof maximumValue === "number" && Number.isFinite(maximumValue)) {
+            maximums.push(maximumValue);
+          }
+
+          const condition = entry.weather?.[0]?.description;
+          if (condition) conditions.set(condition, (conditions.get(condition) ?? 0) + 1);
+          if (
+            typeof entry.pop === "number" &&
+            Number.isFinite(entry.pop) &&
+            entry.pop >= 0 &&
+            entry.pop <= 1
+          ) {
+            precipitationChances.push(entry.pop);
+          }
+        }
+
+        const condition = [...conditions.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+        const temperatures = {
+          ...(minimums.length ? { minTemperatureC: Math.round(Math.min(...minimums)) } : {}),
+          ...(maximums.length ? { maxTemperatureC: Math.round(Math.max(...maximums)) } : {})
+        };
+        const peakPrecipitationChance = precipitationChances.length
+          ? Math.round(Math.max(...precipitationChances) * 100)
+          : undefined;
+
+        return {
+          day,
+          date,
+          status: "available" as const,
+          ...(condition ? { condition } : {}),
+          ...temperatures,
+          ...(peakPrecipitationChance !== undefined ? { peakPrecipitationChance } : {})
+        };
+      }
+
+      return {
+        day,
+        date,
+        status: lastForecastDate && date > lastForecastDate
+          ? "not_yet_available" as const
+          : "unavailable" as const
+      };
+    });
+  } catch (error) {
+    console.error(
+      "OpenWeather forecast request failed; continuing without daily forecasts:",
+      error instanceof Error ? error.message : "Unknown error"
+    );
+    return unavailableForecastDays(tripDates);
+  } finally {
+    clearTimeout(timeout);
+  }
+}

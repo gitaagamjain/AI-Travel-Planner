@@ -1,7 +1,15 @@
 // backend/src/controllers/planning.controller.ts
 import { Request, Response } from "express";
 import { GoogleGenAI } from "@google/genai";
-import { webSearchDeclaration, executeWebSearch, weatherDeclaration, executeWeatherCheck } from "../ai/tools.js";
+import {
+  webSearchDeclaration,
+  executeWebSearch,
+  weatherDeclaration,
+  executeWeatherCheck,
+  executeDailyWeatherForecast
+} from "../ai/tools.js";
+import { retryTransientRequest } from "../utils/retryTransientRequest.js";
+import { getStartDateError } from "../utils/startDateValidation.js";
 
 // Initialize the Gemini client
 const ai = new GoogleGenAI({
@@ -9,31 +17,29 @@ const ai = new GoogleGenAI({
   httpOptions: { timeout: 60_000 }
 });
 
-async function retryTransientRequest<T>(request: () => Promise<T>): Promise<T> {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return await request();
-    } catch (error) {
-      const status =
-        typeof error === "object" && error !== null && "status" in error
-          ? error.status
-          : undefined;
-      const canRetry =
-        typeof status === "number" && [429, 500, 503, 504].includes(status);
-
-      if (!canRetry || attempt >= 2) throw error;
-
-      await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** attempt));
-    }
-  }
-}
-
 export async function generateMap(req: Request, res: Response) {
-  const { origin, destination, duration, budget } = req.body;
+  const { origin, destination, duration, budget, startDate, destinationCoordinates } = req.body;
 
   if (!origin || !destination) {
     return res.status(400).json({ error: "Origin and destination are required." });
   }
+
+  if (startDate !== undefined) {
+    const startDateError = getStartDateError(startDate);
+    if (startDateError) return res.status(400).json({ error: startDateError });
+  }
+
+  const dailyWeatherPromise = executeDailyWeatherForecast(
+    destinationCoordinates,
+    typeof startDate === "string" ? startDate : undefined,
+    duration
+  ).catch((error: unknown) => {
+    console.error(
+      "Daily forecast enrichment failed; continuing itinerary generation:",
+      error instanceof Error ? error.message : "Unknown error"
+    );
+    return [];
+  });
 
   // 1. Define the numerical brackets based on the user's dropdown selection
   let budgetRange = "";
@@ -97,7 +103,7 @@ export async function generateMap(req: Request, res: Response) {
     console.log(`Generating itinerary for ${origin} to ${destination} (${duration} days).`);
 
     const chat = ai.chats.create({
-      model: "gemini-3.5-flash-lite",
+      model: "gemini-3.6-flash",
       config: {
         systemInstruction,
         tools: [{ functionDeclarations: [webSearchDeclaration, weatherDeclaration] }],
@@ -154,7 +160,8 @@ export async function generateMap(req: Request, res: Response) {
     const finalPayload = JSON.parse(cleanJson);
     console.log(`Successfully parsed JSON! Days generated: ${finalPayload.itinerary?.length || 0}`);
 
-    return res.json(finalPayload);
+    const dailyWeather = await dailyWeatherPromise;
+    return res.json({ ...finalPayload, dailyWeather });
 
   } catch (error) {
     console.error("LLM Generation Error:", error);

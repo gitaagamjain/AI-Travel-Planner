@@ -606,6 +606,14 @@ export class MapRenderer {
     }
   }
 
+  public focusPoint(latitude: number, longitude: number): void {
+    this.map.flyTo({
+      center: [longitude, latitude],
+      zoom: Math.max(this.map.getZoom(), 15),
+      duration: 700
+    });
+  }
+
   public destroy(): void {
     // -------------------------
     // Markers
